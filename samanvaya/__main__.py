@@ -193,15 +193,42 @@ def register_cli(
     res_dict = result.to_dict()
 
     chk_eval = None
-    if checkpoints_path and Path(checkpoints_path).is_file():
-        from samanvaya.validation.checkpoints import load_checkpoints, evaluate_checkpoints
-        try:
-            chk_pts = load_checkpoints(checkpoints_path)
-            if result.transform_matrix is not None:
+    validation_status = "NOT_REQUESTED"
+    validation_error: dict[str, str] | None = None
+    if checkpoints_path:
+        chk_file = Path(checkpoints_path)
+        if not chk_file.is_file():
+            validation_status = "DATA_UNAVAILABLE"
+            validation_error = {
+                "type": "FileNotFoundError",
+                "message": f"Checkpoint file not found: {checkpoints_path}",
+            }
+            res_dict["independent_checkpoints_error"] = validation_error["message"]
+        elif result.transform_matrix is None:
+            validation_status = "DATA_UNAVAILABLE"
+            validation_error = {
+                "type": "MissingTransform",
+                "message": "Registration did not produce a transform matrix for checkpoint evaluation.",
+            }
+            res_dict["independent_checkpoints_error"] = validation_error["message"]
+        else:
+            from samanvaya.validation.checkpoints import load_checkpoints, evaluate_checkpoints
+            try:
+                chk_pts = load_checkpoints(checkpoints_path)
                 chk_eval = evaluate_checkpoints(result.transform_matrix, chk_pts)
                 res_dict["independent_checkpoints"] = chk_eval
-        except Exception as exc:
-            res_dict["independent_checkpoints_error"] = str(exc)
+                validation_status = "SUCCEEDED"
+            except Exception as exc:
+                validation_status = "FAILED"
+                validation_error = {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                }
+                res_dict["independent_checkpoints_error"] = str(exc)
+
+    res_dict["validation_status"] = validation_status
+    if validation_error is not None:
+        res_dict["validation_error"] = validation_error
 
     if json_output:
         print(json.dumps(res_dict, indent=2, default=str))
@@ -219,10 +246,13 @@ def register_cli(
         print(f"Transform Model: {result.transform_model}")
         if result.residual_statistics:
             print(f"Reprojection Consensus RMSE: {result.residual_statistics.get('reprojection_rmse_px', 'N/A')} px")
+        print(f"Independent Checkpoint Validation: {validation_status}")
         if chk_eval and chk_eval.get("status") == "READY":
             print(f"Independent Checkpoint RMSE: {chk_eval.get('rmse_pixels', 'N/A')} px ({chk_eval.get('checkpoint_count', 0)} checkpoints)")
             isro_ok = chk_eval.get('rmse_pixels', 999.0) < 0.40
             print(f"Meets ISRO Mandate (< 0.40 px): {isro_ok}")
+        elif validation_error is not None:
+            print(f"Checkpoint Validation Error ({validation_error['type']}): {validation_error['message']}")
         if result.registered_output:
             print(f"Registered Output: {result.registered_output}")
         if result.failure_reason:
@@ -373,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     reg.add_argument("--transform", default="homography", choices=["translation", "similarity", "affine", "homography", "auto"], help="Geometric transformation model")
     reg.add_argument("--no-subpixel", dest="subpixel", action="store_false", default=True, help="Disable analytical subpixel refinement")
     reg.add_argument("--checkpoints", default=None, help="Optional CSV or JSON file of independent validation checkpoints")
+    reg.add_argument("--allow-validation-failure", action="store_true", help="Exit 0 even if requested checkpoint validation fails")
     reg.add_argument("--json", action="store_true", help="Emit registration result as JSON")
 
     # discover-pairs
@@ -427,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "register":
-        register_cli(
+        res = register_cli(
             args.source,
             args.reference,
             output_dir=args.output_dir,
@@ -437,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
             checkpoints_path=args.checkpoints,
             json_output=args.json,
         )
+        if args.checkpoints and res.get("validation_status") in {"FAILED", "DATA_UNAVAILABLE"} and not args.allow_validation_failure:
+            return 2
         return 0
     if args.command == "discover-pairs":
         discover_pairs_cli(root=args.root, out=args.out, min_overlap=args.min_overlap, json_output=args.json)
